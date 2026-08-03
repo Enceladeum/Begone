@@ -30,6 +30,12 @@ public sealed class Config : IPluginConfiguration
     // menu + inventory; you opt into the clickable dots. Remembered like every other setting.
     public bool LensEnabled = false;
 
+    // Global quest-marker cleanup. When on, the over-head quest bubbles (the ! and ? balloons, i.e.
+    // GameObject.NamePlateIconId) are zeroed on every visible event NPC — the NPCs themselves stay, only the
+    // markers go. Independent of the dot lens and the per-NPC hide list; applies in every zone until turned
+    // off. Off by default.
+    public bool HideQuestMarkers = false;
+
     // territoryId (uint) -> what's hidden there.
     public Dictionary<uint, MapEntry> Maps = new();
 

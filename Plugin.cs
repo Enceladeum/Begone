@@ -54,7 +54,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
     public void Dispose()
     {
         Services.ClientState.TerritoryChanged -= _window.OnTerritoryChanged;
-        _window.RestoreLiveSession();   // clear RenderFlags on everything we hid this session; config still remembers
+        _window.RestoreLiveSession();     // clear RenderFlags on everything we hid this session; config still remembers
+        _window.RestoreQuestMarkers();    // put back any quest markers the global toggle removed this session
         Services.CommandManager.RemoveHandler("/begone");
         Services.PluginInterface.UiBuilder.Draw -= _window.Tick;
         Services.PluginInterface.UiBuilder.Draw -= _windows.Draw;
@@ -82,6 +83,14 @@ public sealed unsafe class BegoneWindow : Window
 
     private readonly List<NpcRow> _rows = new();
     private nint _hoveredAddr = 0;
+
+    // Global quest-marker cleanup ledger (Config.HideQuestMarkers). objectIndex -> (the NPC's BaseId when we
+    // first zeroed it, its original NamePlateIconId), so turning the toggle back off can put the exact marker
+    // back. The BaseId is stored alongside so a reused table slot — a DIFFERENT NPC now occupying the same
+    // index — is detected and never has some other NPC's marker restored onto it. Only NPCs the global toggle
+    // zeroed live here; per-NPC full-hides are handled by ApplyHide and never captured (their body is gone, so
+    // the marker is moot).
+    private readonly Dictionary<ushort, (uint DataId, uint Icon)> _savedMarker = new();
 
     // How many NPCs are in range right now (visible + our-hidden), recomputed each gather for the count line.
     private int _inRange;
@@ -219,11 +228,37 @@ public sealed unsafe class BegoneWindow : Window
         }
     }
 
-    // On zone change, live objects are rebuilt fresh by the game. We do NOT drop tracking (it's persisted per
-    // territory). Tick() runs every frame and re-applies the remembered hides for whatever territory we're now
-    // in, so there's nothing to do here — but we keep the hook subscribed as the documented seam for this.
+    // Bring back the over-head quest markers the global toggle removed (called when the toggle flips off, and on
+    // unload). Re-fetch each object live (never deref a saved pointer — objects stream/re-index), verify the slot
+    // still holds the SAME NPC (BaseId match) so a reused index can't get the wrong marker, and skip any NPC that
+    // is also per-NPC-hidden (its body is gone, so a restored marker would float over nothing; the per-frame walk
+    // re-zeros it anyway). Best-effort: the saved value is the marker as it was when we first zeroed it; if the
+    // quest state changed meanwhile, the game re-derives the correct marker on your next interaction with the NPC.
+    public void RestoreQuestMarkers()
+    {
+        if (_savedMarker.Count == 0) return;
+        var map = _config.Maps.TryGetValue(Territory, out var e) ? e : null;
+        foreach (var kv in _savedMarker)
+        {
+            var obj = Services.ObjectTable[(int)kv.Key];
+            if (obj == null) continue;
+            var native = (GameObject*)obj.Address;
+            if (native == null) continue;
+            if (native->ObjectKind != ObjectKind.EventNpc) continue;            // slot may have been reused
+            if (obj.BaseId != kv.Value.DataId) continue;                        // a different NPC holds this slot now
+            if (map != null && map.HiddenDataIds.Contains(obj.BaseId)) continue; // keep per-NPC-hidden NPCs marker-less
+            native->NamePlateIconId = kv.Value.Icon;
+        }
+        _savedMarker.Clear();
+    }
+
+    // On zone change, live objects are rebuilt fresh by the game. We do NOT drop the remembered hides (they're
+    // persisted per territory) — Tick() re-applies them for whatever territory we're now in. We DO drop the
+    // quest-marker ledger: its object indices belonged to the old zone's now-destroyed objects, so restoring
+    // through them is meaningless; the new zone captures fresh originals if the toggle is still on.
     public void OnTerritoryChanged(uint territory)
     {
+        _savedMarker.Clear();
     }
 
     // ---- the per-frame object walk -------------------------------------------------------
@@ -253,6 +288,7 @@ public sealed unsafe class BegoneWindow : Window
             if (native->ObjectKind != ObjectKind.EventNpc) continue;
 
             var dataId = obj.BaseId;
+            var idx = (ushort)obj.ObjectIndex;
             bool hidden = map != null && map.HiddenDataIds.Contains(dataId);
 
             // Re-apply the remembered hide to the live object every frame: late-streaming NPCs get the same
@@ -265,6 +301,18 @@ public sealed unsafe class BegoneWindow : Window
             // No distance gate — we ride the game's natural culling: if it's in the table and drawn, it counts.
             if (!hidden && !IsRendered(native)) continue;
 
+            // Global quest-marker cleanup (Config.HideQuestMarkers): keep the NPC's body, drop just the
+            // over-head ! / ? balloon. Only non-hidden NPCs need this — a per-NPC-hidden NPC already had its
+            // marker zeroed by ApplyHide above. Capture the original the first time we touch each NPC (and
+            // re-capture only when this table slot now holds a different NPC) so turning the toggle off can
+            // put the exact marker back.
+            if (_config.HideQuestMarkers && !hidden)
+            {
+                if (!_savedMarker.TryGetValue(idx, out var saved) || saved.DataId != dataId)
+                    _savedMarker[idx] = (dataId, native->NamePlateIconId);
+                if (native->NamePlateIconId != 0) native->NamePlateIconId = 0;
+            }
+
             _inRange++;
 
             if (hidden && map != null)
@@ -275,7 +323,6 @@ public sealed unsafe class BegoneWindow : Window
 
             if (!buildRows) continue;
 
-            var idx = (ushort)obj.ObjectIndex;
             var name = obj.Name.ToString();
             if (string.IsNullOrEmpty(name))
                 name = (hidden && map != null && map.Names.TryGetValue(dataId, out var cached)) ? cached : "EventNpc #" + idx;
@@ -302,7 +349,9 @@ public sealed unsafe class BegoneWindow : Window
     public void Tick()
     {
         bool anythingHere = _config.Maps.TryGetValue(Territory, out var e) && e.HiddenDataIds.Count > 0;
-        if (!anythingHere && !IsOpen) { _inRange = 0; return; }
+        // Also walk every frame while the global quest-marker toggle is on, so it applies in every zone the
+        // moment you arrive — even with the window closed and nothing per-NPC-hidden here.
+        if (!anythingHere && !_config.HideQuestMarkers && !IsOpen) { _inRange = 0; return; }
         WalkObjects(buildRows: false);
     }
 
@@ -325,6 +374,18 @@ public sealed unsafe class BegoneWindow : Window
         }
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Show a clickable dot over every visible NPC in the world.\nClick a dot to hide that NPC; click again to bring it back.");
+
+        // Global quest-marker cleanup — independent of the lens and the per-NPC hide list. Turning it OFF puts
+        // the markers back immediately; turning it ON takes effect on the next frame walk.
+        bool questMarkers = _config.HideQuestMarkers;
+        if (ImGui.Checkbox("Hide quest markers", ref questMarkers))
+        {
+            _config.HideQuestMarkers = questMarkers;
+            if (!questMarkers) RestoreQuestMarkers();
+            _config.Save();
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Remove the ! and ? quest bubbles floating over NPCs' heads, everywhere.\nThe NPCs stay - only the markers are hidden. Cosmetic and client-side only.");
 
         ImGui.Spacing();
         ImGui.TextWrapped("Click to hide any NPC. Click again to display. Cosmetic and client-side only, everyone else still sees them. Quest hidden NPCs will lose the quest indicator when revealed until you talk to them.");

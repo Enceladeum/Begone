@@ -14,6 +14,7 @@ plugin for FFXIV (Dalamud). For screenshots, roleplay, or just a cleaner scene.
   for you (they exist in memory but aren't drawn) never get a dot, so no phantom clutter.
 - Only **event NPCs** can be hidden. Mobs (BattleNpcs: dungeon/field enemies, striking dummies, summons) are
   never targeted and never get a dot.
+- **Hide quest markers**: a global toggle to hide the `!` / `?` quest markers over NPCs' heads, keeping the NPCs (cosmetic, client-side).
 
 ## Remembered, with an inventory
 - Your hides are **remembered** across zone changes, plugin reloads, and sessions. Re-enter a map and the NPCs
@@ -63,7 +64,9 @@ plugin for FFXIV (Dalamud). For screenshots, roleplay, or just a cleaner scene.
 ## Notes for developers
 The hide lever is `GameObject.RenderFlags |= VisibilityFlags.Model` (`1 << 1`, i.e. `0x02`, the model/appearance
 render-gate that preserves the DrawObject), plus zeroing `NamePlateIconId` so no floating quest marker is left
-behind. Persistence is keyed by **(TerritoryType, BaseId)**, never ObjectIndex, which is a transient object-table
+behind. The global **Hide quest markers** toggle applies that same `NamePlateIconId` zero on its own (RenderFlags
+untouched) across every visible event NPC, remembering each original marker so turning the toggle off restores them.
+Persistence is keyed by **(TerritoryType, BaseId)**, never ObjectIndex, which is a transient object-table
 slot that re-indexes across zone loads; an event NPC's BaseId (the model/appearance id, formerly `DataId`) is
 stable per NPC per zone. A once-per-frame pass
 (`UiBuilder.Draw`, framework thread) re-applies remembered hides to live event NPCs and keeps the count fresh,
